@@ -9,6 +9,8 @@
 #define LOGIC_USB_RX_FIFO_SIZE    2048U
 #define LOGIC_USB_MAX_PAYLOAD     480U
 #define LOGIC_USB_TX_QUEUE_DEPTH  4U
+#define LOGIC_USB_TEST_INTERVAL_MS 10U
+#define LOGIC_USB_TEST_SAMPLE_SIZE 64U
 
 typedef struct
 {
@@ -48,6 +50,8 @@ static LogicAnalyzerUsbConfig capture_config =
 };
 static volatile uint8_t capture_requested;
 static uint8_t next_sequence;
+static uint32_t test_stream_last_tick;
+static uint32_t test_stream_counter;
 
 static LogicUsbRxState rx_state;
 static uint8_t rx_type;
@@ -315,6 +319,8 @@ void LogicAnalyzerUsb_Init(void)
   tx_in_flight = 0U;
   capture_requested = 0U;
   next_sequence = 0U;
+  test_stream_last_tick = HAL_GetTick();
+  test_stream_counter = 0U;
   rx_state = RX_SYNC_0;
 }
 
@@ -367,6 +373,36 @@ void LogicAnalyzerUsb_Process(void)
     {
       tx_in_flight = 1U;
     }
+  }
+}
+
+void LogicAnalyzerUsb_RunTestStream(void)
+{
+  uint8_t sample[LOGIC_USB_TEST_SAMPLE_SIZE];
+  uint32_t now;
+  uint8_t index;
+
+  if (capture_requested == 0U)
+  {
+    return;
+  }
+
+  now = HAL_GetTick();
+  if ((uint32_t)(now - test_stream_last_tick) < LOGIC_USB_TEST_INTERVAL_MS)
+  {
+    return;
+  }
+  test_stream_last_tick = now;
+
+  write_u32_le(sample, test_stream_counter);
+  for (index = 4U; index < LOGIC_USB_TEST_SAMPLE_SIZE; index++)
+  {
+    sample[index] = (uint8_t)(test_stream_counter + index);
+  }
+
+  if (LogicAnalyzerUsb_SendSamples(sample, sizeof(sample)))
+  {
+    test_stream_counter++;
   }
 }
 

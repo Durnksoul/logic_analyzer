@@ -1,10 +1,11 @@
 """USB CDC test client for the logic_analyzer firmware.
 
-Requirements: py -m pip install pyserial
+Install dependency: py -m pip install pyserial
 """
 
 from __future__ import annotations
 
+import argparse
 import struct
 import sys
 import time
@@ -14,7 +15,7 @@ from serial.tools import list_ports
 
 
 PROJECT_NAME = "logic_analyzer"
-BAUDRATE = 115200  # CDC ignores this value, but pyserial requires one.
+BAUDRATE = 115200  # CDC ignores this value; pyserial still requires one.
 SYNC = b"\xA5\x5A"
 
 
@@ -32,36 +33,43 @@ def make_frame(packet_type: int, sequence: int, payload: bytes = b"") -> bytes:
     return SYNC + body + struct.pack("<H", crc16_ccitt(body))
 
 
-def find_logic_analyzer_port() -> str | None:
+def find_port(requested_port: str | None) -> str | None:
+    ports = list(list_ports.comports())
+    if requested_port:
+        for port in ports:
+            if port.device.lower() == requested_port.lower():
+                print(f"Selected device: {port.device} - {port.description}")
+                return port.device
+        print(f"No device: {requested_port} is not currently available.")
+        return None
+
     project_matches = []
     cdc_matches = []
-    for port in list_ports.comports():
+    for port in ports:
         identity = " ".join(
-            value for value in (port.device, port.description, port.manufacturer, port.product) if value
+            str(value) for value in (port.device, port.description, port.manufacturer, port.product, port.hwid) if value
         ).lower()
         if PROJECT_NAME in identity:
             project_matches.append(port)
-        elif "usb serial device" in identity or "virtual com port" in identity:
+        elif any(name in identity for name in ("usb serial", "virtual com", "usb vid:pid", "usb\\vid_")):
             cdc_matches.append(port)
 
     matches = project_matches or cdc_matches
     if not matches:
-        print("没有设备：未扫描到 logic_analyzer 或 USB Serial Device 类型的 COM 设备。")
-        print("提示：请确认板子已上电、固件已烧录，且设备管理器中出现新的 COM 口。")
+        print("No device: no logic_analyzer or USB CDC COM port found.")
+        for port in ports:
+            print(f"  {port.device} - {port.description} - {port.hwid}")
+        print("Specify the port manually, for example: py usb_test.py --port COM22")
         return None
 
-    if len(matches) > 1:
-        print("发现多个候选 USB CDC 设备，使用第一个：")
-
     selected = matches[0]
-    print(f"已选择设备：{selected.device} — {selected.description}")
+    print(f"Selected device: {selected.device} - {selected.description}")
     return selected.device
 
 
 def receive_frame(port: serial.Serial, timeout_s: float = 2.0) -> tuple[int, int, bytes]:
     deadline = time.monotonic() + timeout_s
     buffer = bytearray()
-
     while time.monotonic() < deadline:
         buffer.extend(port.read(port.in_waiting or 1))
         start = buffer.find(SYNC)
@@ -69,7 +77,6 @@ def receive_frame(port: serial.Serial, timeout_s: float = 2.0) -> tuple[int, int
             if len(buffer) > 1:
                 del buffer[:-1]
             continue
-
         if len(buffer) < start + 8:
             continue
 
@@ -85,10 +92,9 @@ def receive_frame(port: serial.Serial, timeout_s: float = 2.0) -> tuple[int, int
         actual_crc = crc16_ccitt(packet[2 : 6 + length])
         if expected_crc != actual_crc:
             del buffer[: start + total]
-            raise RuntimeError("收到的数据帧 CRC 校验失败")
+            raise RuntimeError("received frame CRC check failed")
         return packet_type, sequence, packet[6 : 6 + length]
-
-    raise TimeoutError("设备没有在 2 秒内响应")
+    raise TimeoutError("device did not respond within two seconds")
 
 
 def request(port: serial.Serial, packet_type: int, sequence: int, payload: bytes = b"") -> tuple[int, int, bytes]:
@@ -97,25 +103,174 @@ def request(port: serial.Serial, packet_type: int, sequence: int, payload: bytes
     return receive_frame(port)
 
 
+def require_ack(reply: tuple[int, int, bytes], command: int, sequence: int) -> None:
+    packet_type, reply_sequence, payload = reply
+    if packet_type != 0x80 or reply_sequence != sequence or payload != bytes((command, 0)):
+        raise RuntimeError(f"unexpected ACK: {reply!r}")
+
+
+def require_status(reply: tuple[int, int, bytes], sequence: int, expected_capture: int,
+                   sample_rate: int, sample_count: int, channel_mask: int) -> None:
+    packet_type, reply_sequence, payload = reply
+    if packet_type != 0x82 or reply_sequence != sequence or len(payload) != 12:
+        raise RuntimeError(f"unexpected STATUS: {reply!r}")
+    capture_active = payload[0]
+    actual_mask = struct.unpack_from("<H", payload, 2)[0]
+    actual_rate, actual_count = struct.unpack_from("<II", payload, 4)
+    if (capture_active, actual_rate, actual_count, actual_mask) != (
+        expected_capture, sample_rate, sample_count, channel_mask
+    ):
+        raise RuntimeError(
+            f"STATUS mismatch: capture={capture_active}, rate={actual_rate}, "
+            f"count={actual_count}, mask=0x{actual_mask:04X}"
+        )
+
+
+def run_basic_test(port: serial.Serial) -> None:
+    sample_rate, sample_count, channel_mask = 1_000_000, 4096, 0x00FF
+    config = struct.pack("<IIH", sample_rate, sample_count, channel_mask)
+    require_ack(request(port, 0x01, 1), 0x01, 1)
+    print("PING OK")
+    require_ack(request(port, 0x02, 2, config), 0x02, 2)
+    print("CONFIG OK")
+    require_ack(request(port, 0x03, 3), 0x03, 3)
+    print("START OK")
+    require_status(request(port, 0x05, 4), 4, 1, sample_rate, sample_count, channel_mask)
+    print("STATUS while started OK")
+    require_ack(request(port, 0x04, 5), 0x04, 5)
+    print("STOP OK")
+    require_status(request(port, 0x05, 6), 6, 0, sample_rate, sample_count, channel_mask)
+    print("STATUS while stopped OK")
+
+
+def run_stress_test(port: serial.Serial, iterations: int) -> int:
+    successes = timeouts = crc_errors = protocol_errors = 0
+    print(f"Starting stress test: {iterations} request cycles")
+    for index in range(iterations):
+        sequence = index & 0xFF
+        command = 0x05 if index % 10 == 9 else 0x01
+        try:
+            reply = request(port, command, sequence)
+            if command == 0x01:
+                require_ack(reply, command, sequence)
+            elif reply[0] != 0x82 or reply[1] != sequence or len(reply[2]) != 12:
+                raise RuntimeError(f"unexpected STATUS: {reply!r}")
+            successes += 1
+        except TimeoutError:
+            timeouts += 1
+        except RuntimeError as error:
+            if "CRC" in str(error).upper():
+                crc_errors += 1
+            else:
+                protocol_errors += 1
+        if (index + 1) % 100 == 0 or index + 1 == iterations:
+            print(f"  {index + 1}/{iterations}: OK={successes}, timeout={timeouts}, CRC={crc_errors}, protocol={protocol_errors}")
+    print(f"Stress result: OK={successes}, timeout={timeouts}, CRC={crc_errors}, protocol={protocol_errors}")
+    return 0 if successes == iterations else 3
+
+
+def check_test_sample(payload: bytes) -> int:
+    if len(payload) != 64:
+        raise RuntimeError(f"unexpected sample payload length: {len(payload)}")
+    counter = struct.unpack_from("<I", payload, 0)[0]
+    for index in range(4, 64):
+        if payload[index] != ((counter + index) & 0xFF):
+            raise RuntimeError(f"sample pattern mismatch at byte {index}, counter={counter}")
+    return counter
+
+
+def run_stream_test(port: serial.Serial, seconds: float) -> int:
+    start_sequence = 0xE0
+    stop_sequence = 0xE1
+    samples = bytes_received = missing = sequence_errors = payload_errors = crc_errors = 0
+    previous_counter: int | None = None
+
+    require_ack(request(port, 0x03, start_sequence), 0x03, start_sequence)
+    print(f"Test stream started for {seconds:.1f} seconds (64 bytes every 10 ms).")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            packet_type, _, payload = receive_frame(port, timeout_s=1.0)
+        except TimeoutError:
+            print("Timed out while waiting for sample data.")
+            break
+        except RuntimeError as error:
+            if "CRC" in str(error).upper():
+                crc_errors += 1
+                continue
+            raise
+
+        if packet_type != 0x90:
+            continue
+        try:
+            counter = check_test_sample(payload)
+        except RuntimeError:
+            payload_errors += 1
+            continue
+        if previous_counter is not None:
+            if counter <= previous_counter:
+                sequence_errors += 1
+            elif counter > previous_counter + 1:
+                missing += counter - previous_counter - 1
+        previous_counter = counter
+        samples += 1
+        bytes_received += len(payload)
+
+    # Data frames can still be queued when STOP is sent; read until its ACK arrives.
+    port.write(make_frame(0x04, stop_sequence))
+    port.flush()
+    stop_deadline = time.monotonic() + 2.0
+    stopped = False
+    while time.monotonic() < stop_deadline:
+        packet_type, sequence, payload = receive_frame(port, timeout_s=1.0)
+        if packet_type == 0x90:
+            continue
+        if packet_type == 0x80 and sequence == stop_sequence and payload == b"\x04\x00":
+            stopped = True
+            break
+
+    rate = bytes_received / seconds
+    print(
+        f"Stream result: samples={samples}, payload={bytes_received} B, rate={rate:.1f} B/s, "
+        f"missing={missing}, sequence_errors={sequence_errors}, payload_errors={payload_errors}, CRC={crc_errors}"
+    )
+    if not stopped:
+        print("STOP ACK was not received.")
+        return 4
+    return 0 if samples > 0 and not (missing or sequence_errors or payload_errors or crc_errors) else 3
+
+
 def main() -> int:
-    device = find_logic_analyzer_port()
+    parser = argparse.ArgumentParser(description="logic_analyzer USB CDC test client")
+    parser.add_argument("--port", help="COM port, for example COM22")
+    parser.add_argument("--stress", type=int, metavar="COUNT", help="run COUNT PING/STATUS request cycles")
+    parser.add_argument("--stream", type=float, metavar="SECONDS", help="run the firmware test data stream for SECONDS")
+    args = parser.parse_args()
+
+    device = find_port(args.port)
     if device is None:
+        return 1
+    if args.stress is not None and args.stream is not None:
+        print("use either --stress or --stream, not both")
+        return 1
+    if args.stress is not None and args.stress <= 0 or args.stream is not None and args.stream <= 0:
+        print("test duration/count must be greater than zero")
         return 1
 
     try:
         with serial.Serial(device, BAUDRATE, timeout=0.05) as port:
-            print("PING  :", request(port, 0x01, 1))
-
-            config = struct.pack("<IIH", 1_000_000, 4096, 0x00FF)
-            print("CONFIG:", request(port, 0x02, 2, config))
-            print("START :", request(port, 0x03, 3))
-            print("STATUS:", request(port, 0x05, 4))
-            print("STOP  :", request(port, 0x04, 5))
+            if args.stress is None:
+                if args.stream is None:
+                    run_basic_test(port)
+                else:
+                    return run_stream_test(port, args.stream)
+            else:
+                return run_stress_test(port, args.stress)
     except (serial.SerialException, TimeoutError, RuntimeError) as error:
-        print(f"测试失败：{error}")
+        print(f"Test failed: {error}")
         return 2
 
-    print("USB CDC 命令/响应测试通过。")
+    print("USB CDC command/response test passed.")
     return 0
 
 

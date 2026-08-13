@@ -26,6 +26,7 @@ typedef struct
 
 void LogicAnalyzerUsb_Init(void);
 void LogicAnalyzerUsb_Process(void);
+void LogicAnalyzerUsb_RunTestStream(void);
 void LogicAnalyzerUsb_OnReceive(const uint8_t *data, uint32_t length);
 void LogicAnalyzerUsb_OnTransmitComplete(void);
 

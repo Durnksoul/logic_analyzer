@@ -102,6 +102,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     LogicAnalyzerUsb_Process();
+    LogicAnalyzerUsb_RunTestStream();
   }
   /* USER CODE END 3 */
 }
