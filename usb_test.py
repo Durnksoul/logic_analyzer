@@ -127,7 +127,9 @@ def require_status(reply: tuple[int, int, bytes], sequence: int, expected_captur
 
 
 def run_basic_test(port: serial.Serial) -> None:
-    sample_rate, sample_count, channel_mask = 1_000_000, 4096, 0x00FF
+    sample_rate, sample_count, channel_mask = 20_000, 200, 0x0001
+    require_ack(request(port, 0x06, 0, b"\x00"), 0x06, 0)
+    print("ANALOG MODE OK")
     config = struct.pack("<IIH", sample_rate, sample_count, channel_mask)
     require_ack(request(port, 0x01, 1), 0x01, 1)
     print("PING OK")
@@ -169,28 +171,36 @@ def run_stress_test(port: serial.Serial, iterations: int) -> int:
     return 0 if successes == iterations else 3
 
 
-def check_test_sample(payload: bytes) -> int:
-    if len(payload) != 64:
-        raise RuntimeError(f"unexpected sample payload length: {len(payload)}")
-    counter = struct.unpack_from("<I", payload, 0)[0]
-    for index in range(4, 64):
-        if payload[index] != ((counter + index) & 0xFF):
-            raise RuntimeError(f"sample pattern mismatch at byte {index}, counter={counter}")
-    return counter
+def decode_adc_frame(payload: bytes) -> tuple[int, int, list[int]]:
+    if len(payload) != 400:
+        raise RuntimeError(f"unexpected ADC payload length: {len(payload)}")
+    samples = struct.unpack("<200H", payload)
+    minimum, maximum = min(samples), max(samples)
+    threshold = (minimum + maximum) // 2
+    rising_edges = [
+        index for index in range(1, len(samples))
+        if samples[index - 1] < threshold <= samples[index]
+    ]
+    periods = [later - earlier for earlier, later in zip(rising_edges, rising_edges[1:])]
+    return minimum, maximum, periods
 
 
 def run_stream_test(port: serial.Serial, seconds: float) -> int:
     start_sequence = 0xE0
     stop_sequence = 0xE1
-    samples = bytes_received = missing = sequence_errors = payload_errors = crc_errors = 0
-    previous_counter: int | None = None
+    frames = bytes_received = missing = sequence_errors = payload_errors = crc_errors = 0
+    previous_sequence: int | None = None
+    minimum = 4095
+    maximum = 0
+    period_sum = period_count = 0
 
+    require_ack(request(port, 0x06, 0xDF, b"\x00"), 0x06, 0xDF)
     require_ack(request(port, 0x03, start_sequence), 0x03, start_sequence)
-    print(f"Test stream started for {seconds:.1f} seconds (64 bytes every 10 ms).")
+    print(f"ADC stream started for {seconds:.1f} seconds (200 samples / 10 ms frame).")
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            packet_type, _, payload = receive_frame(port, timeout_s=1.0)
+            packet_type, sequence, payload = receive_frame(port, timeout_s=1.0)
         except TimeoutError:
             print("Timed out while waiting for sample data.")
             break
@@ -203,17 +213,21 @@ def run_stream_test(port: serial.Serial, seconds: float) -> int:
         if packet_type != 0x90:
             continue
         try:
-            counter = check_test_sample(payload)
+            frame_min, frame_max, periods = decode_adc_frame(payload)
         except RuntimeError:
             payload_errors += 1
             continue
-        if previous_counter is not None:
-            if counter <= previous_counter:
+        if previous_sequence is not None:
+            expected_sequence = (previous_sequence + 1) & 0xFF
+            if sequence != expected_sequence:
                 sequence_errors += 1
-            elif counter > previous_counter + 1:
-                missing += counter - previous_counter - 1
-        previous_counter = counter
-        samples += 1
+                missing += (sequence - expected_sequence) & 0xFF
+        previous_sequence = sequence
+        minimum = min(minimum, frame_min)
+        maximum = max(maximum, frame_max)
+        period_sum += sum(periods)
+        period_count += len(periods)
+        frames += 1
         bytes_received += len(payload)
 
     # Data frames can still be queued when STOP is sent; read until its ACK arrives.
@@ -230,14 +244,92 @@ def run_stream_test(port: serial.Serial, seconds: float) -> int:
             break
 
     rate = bytes_received / seconds
+    min_voltage = minimum * 3.3 / 4095
+    max_voltage = maximum * 3.3 / 4095
+    frequency = 20_000 * period_count / period_sum if period_sum else 0.0
     print(
-        f"Stream result: samples={samples}, payload={bytes_received} B, rate={rate:.1f} B/s, "
+        f"ADC result: frames={frames}, payload={bytes_received} B, rate={rate:.1f} B/s, "
+        f"ADC={minimum}..{maximum} ({min_voltage:.3f}..{max_voltage:.3f} V), "
+        f"rising-edge frequency={frequency:.1f} Hz, "
         f"missing={missing}, sequence_errors={sequence_errors}, payload_errors={payload_errors}, CRC={crc_errors}"
     )
     if not stopped:
         print("STOP ACK was not received.")
         return 4
-    return 0 if samples > 0 and not (missing or sequence_errors or payload_errors or crc_errors) else 3
+    return 0 if frames > 0 and not (missing or sequence_errors or payload_errors or crc_errors) else 3
+
+
+def run_digital_test(port: serial.Serial, seconds: float) -> int:
+    start_sequence = 0xD0
+    stop_sequence = 0xD1
+    frame_count = bytes_received = missing = sequence_errors = payload_errors = crc_errors = 0
+    high_counts = [0] * 8
+    rising_counts = [0] * 8
+    previous_levels: int | None = None
+    previous_sequence: int | None = None
+
+    require_ack(request(port, 0x06, 0xCF, b"\x01"), 0x06, 0xCF)
+    require_ack(request(port, 0x03, start_sequence), 0x03, start_sequence)
+    print(f"Digital stream started for {seconds:.1f} seconds (D1-D8 at 20 kHz).")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            packet_type, sequence, payload = receive_frame(port, timeout_s=1.0)
+        except TimeoutError:
+            print("Timed out while waiting for digital data.")
+            break
+        except RuntimeError as error:
+            if "CRC" in str(error).upper():
+                crc_errors += 1
+                continue
+            raise
+
+        if packet_type != 0x90:
+            continue
+        if len(payload) != 200:
+            payload_errors += 1
+            continue
+        if previous_sequence is not None:
+            expected_sequence = (previous_sequence + 1) & 0xFF
+            if sequence != expected_sequence:
+                sequence_errors += 1
+                missing += (sequence - expected_sequence) & 0xFF
+        previous_sequence = sequence
+
+        for level in payload:
+            for channel in range(8):
+                mask = 1 << channel
+                if level & mask:
+                    high_counts[channel] += 1
+                if previous_levels is not None and not (previous_levels & mask) and (level & mask):
+                    rising_counts[channel] += 1
+            previous_levels = level
+        frame_count += 1
+        bytes_received += len(payload)
+
+    port.write(make_frame(0x04, stop_sequence))
+    port.flush()
+    stopped = False
+    stop_deadline = time.monotonic() + 2.0
+    while time.monotonic() < stop_deadline:
+        packet_type, sequence, payload = receive_frame(port, timeout_s=1.0)
+        if packet_type == 0x90:
+            continue
+        if packet_type == 0x80 and sequence == stop_sequence and payload == b"\x04\x00":
+            stopped = True
+            break
+
+    sample_total = frame_count * 200
+    print(f"Digital result: frames={frame_count}, payload={bytes_received} B, missing={missing}, "
+          f"sequence_errors={sequence_errors}, payload_errors={payload_errors}, CRC={crc_errors}")
+    for channel in range(8):
+        high_percent = 100.0 * high_counts[channel] / sample_total if sample_total else 0.0
+        frequency = 20_000 * rising_counts[channel] / sample_total if sample_total else 0.0
+        print(f"  D{channel + 1}: high={high_percent:.1f}%, rising-edge frequency={frequency:.1f} Hz")
+    if not stopped:
+        print("STOP ACK was not received.")
+        return 4
+    return 0 if sample_total and not (missing or sequence_errors or payload_errors or crc_errors) else 3
 
 
 def main() -> int:
@@ -245,25 +337,31 @@ def main() -> int:
     parser.add_argument("--port", help="COM port, for example COM22")
     parser.add_argument("--stress", type=int, metavar="COUNT", help="run COUNT PING/STATUS request cycles")
     parser.add_argument("--stream", type=float, metavar="SECONDS", help="run the firmware test data stream for SECONDS")
+    parser.add_argument("--digital", type=float, metavar="SECONDS", help="run D1-D8 digital input test for SECONDS")
     args = parser.parse_args()
 
     device = find_port(args.port)
     if device is None:
         return 1
-    if args.stress is not None and args.stream is not None:
-        print("use either --stress or --stream, not both")
+    selected_tests = sum(value is not None for value in (args.stress, args.stream, args.digital))
+    if selected_tests > 1:
+        print("use only one of --stress, --stream, or --digital")
         return 1
-    if args.stress is not None and args.stress <= 0 or args.stream is not None and args.stream <= 0:
+    if ((args.stress is not None and args.stress <= 0) or
+            (args.stream is not None and args.stream <= 0) or
+            (args.digital is not None and args.digital <= 0)):
         print("test duration/count must be greater than zero")
         return 1
 
     try:
         with serial.Serial(device, BAUDRATE, timeout=0.05) as port:
             if args.stress is None:
-                if args.stream is None:
+                if args.stream is None and args.digital is None:
                     run_basic_test(port)
-                else:
+                elif args.stream is not None:
                     return run_stream_test(port, args.stream)
+                else:
+                    return run_digital_test(port, args.digital)
             else:
                 return run_stress_test(port, args.stress)
     except (serial.SerialException, TimeoutError, RuntimeError) as error:

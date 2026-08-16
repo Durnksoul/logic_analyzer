@@ -49,6 +49,17 @@
 
 /* USER CODE BEGIN PV */
 
+#define ADC_FRAME_SAMPLES   200U
+#define ADC_DMA_SAMPLES     (ADC_FRAME_SAMPLES * 2U)
+#define DIGITAL_FRAME_SAMPLES 200U
+#define DIGITAL_DMA_SAMPLES   (DIGITAL_FRAME_SAMPLES * 2U)
+
+static uint16_t adc_samples[ADC_DMA_SAMPLES];
+static volatile uint8_t adc_ready_mask;
+static uint8_t digital_samples[DIGITAL_DMA_SAMPLES];
+static volatile uint16_t digital_write_index;
+static volatile uint8_t digital_ready_mask;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -59,6 +70,117 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static void AdcUsb_Process(void)
+{
+  uint8_t ready_mask;
+
+  if (!LogicAnalyzerUsb_IsCaptureRequested() ||
+      (LogicAnalyzerUsb_GetCaptureMode() != LOGIC_USB_MODE_ANALOG))
+  {
+    adc_ready_mask = 0U;
+    return;
+  }
+
+  ready_mask = adc_ready_mask;
+  if ((ready_mask & 0x01U) != 0U)
+  {
+    if (LogicAnalyzerUsb_SendSamples((const uint8_t *)&adc_samples[0],
+                                     ADC_FRAME_SAMPLES * sizeof(adc_samples[0])))
+    {
+      adc_ready_mask &= (uint8_t)~0x01U;
+    }
+  }
+  else if ((ready_mask & 0x02U) != 0U)
+  {
+    if (LogicAnalyzerUsb_SendSamples((const uint8_t *)&adc_samples[ADC_FRAME_SAMPLES],
+                                     ADC_FRAME_SAMPLES * sizeof(adc_samples[0])))
+    {
+      adc_ready_mask &= (uint8_t)~0x02U;
+    }
+  }
+}
+
+static uint8_t Digital_ReadInputs(void)
+{
+  uint32_t port_d = GPIOD->IDR;
+  uint32_t port_b = GPIOB->IDR;
+
+  return (uint8_t)(((port_d >> 8U) & 0x07U) |
+                   ((port_d >> 9U) & 0x08U) |
+                   ((port_d >> 9U) & 0x70U) |
+                   ((port_b & GPIO_PIN_3) ? 0x80U : 0U));
+}
+
+static void DigitalUsb_Process(void)
+{
+  uint8_t ready_mask;
+
+  if (!LogicAnalyzerUsb_IsCaptureRequested() ||
+      (LogicAnalyzerUsb_GetCaptureMode() != LOGIC_USB_MODE_DIGITAL))
+  {
+    digital_ready_mask = 0U;
+    return;
+  }
+
+  ready_mask = digital_ready_mask;
+  if ((ready_mask & 0x01U) != 0U)
+  {
+    if (LogicAnalyzerUsb_SendSamples(&digital_samples[0], DIGITAL_FRAME_SAMPLES))
+    {
+      digital_ready_mask &= (uint8_t)~0x01U;
+    }
+  }
+  else if ((ready_mask & 0x02U) != 0U)
+  {
+    if (LogicAnalyzerUsb_SendSamples(&digital_samples[DIGITAL_FRAME_SAMPLES], DIGITAL_FRAME_SAMPLES))
+    {
+      digital_ready_mask &= (uint8_t)~0x02U;
+    }
+  }
+}
+
+void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc == &hadc1)
+  {
+    adc_ready_mask |= 0x01U;
+  }
+}
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc == &hadc1)
+  {
+    adc_ready_mask |= 0x02U;
+  }
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  uint16_t index;
+
+  if ((htim != &htim2) || !LogicAnalyzerUsb_IsCaptureRequested() ||
+      (LogicAnalyzerUsb_GetCaptureMode() != LOGIC_USB_MODE_DIGITAL))
+  {
+    return;
+  }
+
+  index = digital_write_index;
+  digital_samples[index] = Digital_ReadInputs();
+  index++;
+
+  if (index == DIGITAL_FRAME_SAMPLES)
+  {
+    digital_ready_mask |= 0x01U;
+  }
+  else if (index == DIGITAL_DMA_SAMPLES)
+  {
+    digital_ready_mask |= 0x02U;
+    index = 0U;
+  }
+  digital_write_index = index;
+}
 
 /* USER CODE END 0 */
 
@@ -97,7 +219,14 @@ int main(void)
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
   LogicAnalyzerUsb_Init();
-  MX_USB_DEVICE_Init();
+  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_samples, ADC_DMA_SAMPLES) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_Base_Start_IT(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* USER CODE END 2 */
 
@@ -109,7 +238,8 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     LogicAnalyzerUsb_Process();
-    LogicAnalyzerUsb_RunTestStream();
+    AdcUsb_Process();
+    DigitalUsb_Process();
   }
   /* USER CODE END 3 */
 }

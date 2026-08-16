@@ -9,8 +9,8 @@
 #define LOGIC_USB_RX_FIFO_SIZE    2048U
 #define LOGIC_USB_MAX_PAYLOAD     480U
 #define LOGIC_USB_TX_QUEUE_DEPTH  4U
-#define LOGIC_USB_TEST_INTERVAL_MS 10U
-#define LOGIC_USB_TEST_SAMPLE_SIZE 64U
+#define LOGIC_USB_ADC_SAMPLE_RATE_HZ  20000U
+#define LOGIC_USB_ADC_FRAME_SAMPLES   200U
 
 typedef struct
 {
@@ -44,14 +44,13 @@ static volatile uint8_t tx_in_flight;
 
 static LogicAnalyzerUsbConfig capture_config =
 {
-  .sample_rate_hz = 1000000U,
-  .sample_count = 1024U,
-  .channel_mask = 0xFFFFU
+  .sample_rate_hz = LOGIC_USB_ADC_SAMPLE_RATE_HZ,
+  .sample_count = LOGIC_USB_ADC_FRAME_SAMPLES,
+  .channel_mask = 0x0001U
 };
 static volatile uint8_t capture_requested;
+static uint8_t capture_mode;
 static uint8_t next_sequence;
-static uint32_t test_stream_last_tick;
-static uint32_t test_stream_counter;
 
 static LogicUsbRxState rx_state;
 static uint8_t rx_type;
@@ -176,10 +175,16 @@ static void handle_packet(void)
     case LOGIC_USB_CMD_CONFIG:
       if (rx_length == 10U)
       {
-        capture_config.sample_rate_hz = read_u32_le(&rx_payload[0]);
-        capture_config.sample_count = read_u32_le(&rx_payload[4]);
-        capture_config.channel_mask = read_u16_le(&rx_payload[8]);
-        queue_ack(rx_type, rx_sequence);
+        if ((read_u32_le(&rx_payload[0]) == LOGIC_USB_ADC_SAMPLE_RATE_HZ) &&
+            (read_u32_le(&rx_payload[4]) == LOGIC_USB_ADC_FRAME_SAMPLES) &&
+            (read_u16_le(&rx_payload[8]) == 0x0001U))
+        {
+          queue_ack(rx_type, rx_sequence);
+        }
+        else
+        {
+          queue_nack(rx_type, rx_sequence, 4U);
+        }
       }
       else
       {
@@ -219,6 +224,20 @@ static void handle_packet(void)
       else
       {
         queue_nack(rx_type, rx_sequence, 1U);
+      }
+      break;
+
+    case LOGIC_USB_CMD_SET_MODE:
+      if ((rx_length == 1U) && (capture_requested == 0U) &&
+          ((rx_payload[0] == LOGIC_USB_MODE_ANALOG) ||
+           (rx_payload[0] == LOGIC_USB_MODE_DIGITAL)))
+      {
+        capture_mode = rx_payload[0];
+        queue_ack(rx_type, rx_sequence);
+      }
+      else
+      {
+        queue_nack(rx_type, rx_sequence, 4U);
       }
       break;
 
@@ -318,9 +337,8 @@ void LogicAnalyzerUsb_Init(void)
   tx_count = 0U;
   tx_in_flight = 0U;
   capture_requested = 0U;
+  capture_mode = LOGIC_USB_MODE_ANALOG;
   next_sequence = 0U;
-  test_stream_last_tick = HAL_GetTick();
-  test_stream_counter = 0U;
   rx_state = RX_SYNC_0;
 }
 
@@ -376,39 +394,14 @@ void LogicAnalyzerUsb_Process(void)
   }
 }
 
-void LogicAnalyzerUsb_RunTestStream(void)
-{
-  uint8_t sample[LOGIC_USB_TEST_SAMPLE_SIZE];
-  uint32_t now;
-  uint8_t index;
-
-  if (capture_requested == 0U)
-  {
-    return;
-  }
-
-  now = HAL_GetTick();
-  if ((uint32_t)(now - test_stream_last_tick) < LOGIC_USB_TEST_INTERVAL_MS)
-  {
-    return;
-  }
-  test_stream_last_tick = now;
-
-  write_u32_le(sample, test_stream_counter);
-  for (index = 4U; index < LOGIC_USB_TEST_SAMPLE_SIZE; index++)
-  {
-    sample[index] = (uint8_t)(test_stream_counter + index);
-  }
-
-  if (LogicAnalyzerUsb_SendSamples(sample, sizeof(sample)))
-  {
-    test_stream_counter++;
-  }
-}
-
 bool LogicAnalyzerUsb_IsCaptureRequested(void)
 {
   return capture_requested != 0U;
+}
+
+uint8_t LogicAnalyzerUsb_GetCaptureMode(void)
+{
+  return capture_mode;
 }
 
 const LogicAnalyzerUsbConfig *LogicAnalyzerUsb_GetConfig(void)
